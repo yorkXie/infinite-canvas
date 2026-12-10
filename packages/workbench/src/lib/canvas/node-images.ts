@@ -8,8 +8,15 @@ export function imageSlot(image: Omit<UploadedImage, "url"> & { url?: string }, 
 }
 
 export function imageMetadata(image: Omit<UploadedImage, "url"> & { url?: string }, imageModel?: CanvasImageModel, createdAt?: number): CanvasNodeMetadata {
-    const item = imageSlot(image, nanoid(), imageModel, createdAt);
-    return { ...primaryImageFields(item), status: "success", images: [item] };
+    return imageGroupMetadata([imageSlot(image, nanoid(), imageModel, createdAt)]);
+}
+
+export function imageResultSlots(images: readonly (Omit<UploadedImage, "url"> & { url?: string })[], imageModel: CanvasImageModel, createdAt: number, batchId = nanoid(), slotId = batchId): CanvasNodeImage[] {
+    return images.map((image, index) => imageSlot(image, index === 0 ? slotId : `${batchId}-result-${index + 1}`, imageModel, createdAt));
+}
+
+export function imageGroupMetadata(images: CanvasNodeImage[]): CanvasNodeMetadata {
+    return { ...primaryImageFields(images[0]), status: "success", images };
 }
 
 export function primaryImageFields(image?: CanvasNodeImage) {
@@ -33,8 +40,10 @@ export function savedNodeImages(meta?: CanvasNodeMetadata): CanvasNodeImage[] {
     return [item, ...images];
 }
 
-/** 每张成功的新图置顶。恢复任务可能乱序返回，用实际完成时间与手动置顶时间还原顺序。 */
-export function completeBatchImage(node: CanvasNodeData, image: CanvasNodeImage, options: { allowNewSlot?: boolean; recovered?: boolean } = {}): CanvasNodeData {
+/** 同一请求的图片保留回包顺序，整组置顶。恢复时按完成时间和手动置顶时间保留更新的图片。 */
+export function completeBatchImages(node: CanvasNodeData, results: CanvasNodeImage[], options: { allowNewSlot?: boolean; recovered?: boolean } = {}): CanvasNodeData {
+    const [image] = results;
+    if (!image) return node;
     const previous = node.metadata?.images ?? [];
     const slot = previous.find((item) => item.id === image.id);
     if (!slot && !options.allowNewSlot) return node;
@@ -42,13 +51,14 @@ export function completeBatchImage(node: CanvasNodeData, image: CanvasNodeImage,
 
     const newer: CanvasNodeImage[] = [];
     const others: CanvasNodeImage[] = [];
+    const resultIds = new Set(results.map((item) => item.id));
     for (const item of previous) {
-        if (item.id === image.id) continue;
+        if (resultIds.has(item.id)) continue;
         const movedAt = item.promotedAt ?? item.createdAt;
         if (options.recovered && image.createdAt !== undefined && movedAt !== undefined && movedAt > image.createdAt && (item.storageKey || item.content)) newer.push(item);
         else others.push(item);
     }
-    const images = [...newer, image, ...others];
+    const images = [...newer, ...results, ...others];
     const primary = images[0];
     const metadata = { ...node.metadata, images };
     if (primary.id === node.metadata?.primaryImageId && primary.id !== image.id) return { ...node, metadata };

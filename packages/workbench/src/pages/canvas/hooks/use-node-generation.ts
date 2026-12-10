@@ -12,7 +12,7 @@ import { ModelExecutionError } from "@infinite-canvas/shared/model-http";
 import { CanvasNodeType, isCanvasTaskBinding, isWebVideoTaskOwner, type CanvasNodeData, type CanvasNodeMetadata, type CanvasNodeText, type CanvasTaskBinding, type CanvasWebVideoTask } from "@infinite-canvas/shared/canvas/schema/canvas";
 import type { CanvasDocumentOp } from "@infinite-canvas/shared/canvas/ops/apply";
 import type { CanvasSession } from "@workbench/lib/canvas/canvas-session";
-import { prepareImage } from "@workbench/lib/canvas/canvas-session-media";
+import { prepareImageGroup } from "@workbench/lib/canvas/canvas-session-media";
 import { builtinPlugin } from "@workbench/lib/plugins/registry";
 import { emitPluginEvent } from "@workbench/lib/plugins/runtime";
 import { getNodeDefinition, getNodeSpec, readNodeResource } from "@workbench/lib/canvas/node-registry";
@@ -27,8 +27,8 @@ import { useConfigStore, useEffectiveConfig, type AiConfig } from "@workbench/st
 import { useAssetStore } from "@workbench/stores/use-asset-store";
 import { getDataUrlByteSize } from "@workbench/lib/image-utils";
 import { fitNodeSize } from "@workbench/lib/canvas/canvas-node-size";
-import { audioMetadata, buildAudioGenerationMetadata, buildImageGenerationMetadata, captureImageModel, createCanvasNode, imageMetadata, videoMetadata } from "@workbench/lib/canvas/canvas-node-factory";
-import { completeBatchImage, imageSlot, primaryImageFields, savedNodeImages } from "@workbench/lib/canvas/node-images";
+import { audioMetadata, buildAudioGenerationMetadata, buildImageGenerationMetadata, captureImageModel, createCanvasNode, videoMetadata } from "@workbench/lib/canvas/canvas-node-factory";
+import { completeBatchImages, imageGroupMetadata, imageResultSlots, primaryImageFields, savedNodeImages } from "@workbench/lib/canvas/node-images";
 import { buildGenerationConfig, generationReferences, getGenerationCount, hasResumableVideoTask, isGenerationCanceled, resetWebVideoSubmission, resolveMetadataReferences, sourceNodeReferenceImages } from "@workbench/lib/canvas/canvas-generation-helpers";
 import { buildNodeGenerationContext, buildNodeResponseMessages } from "@workbench/components/canvas/canvas-node-generation";
 import type { CanvasNodeGenerationMode } from "@workbench/components/canvas/canvas-node-prompt-panel";
@@ -114,13 +114,13 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
         return true;
     }, [session, task.canApply, task.applied]);
 
-    const applyImageResult = useCallback<ApplyCanvasImageResult>(async ({ nodeId, signal, taskId }, url, update, onAccepted) => {
+    const applyImageResult = useCallback<ApplyCanvasImageResult>(async ({ nodeId, signal, taskId }, urls, update, onAccepted) => {
         if (taskId && !task.canApply(taskId, nodeId, signal)) throw new ModelExecutionError("MODEL_TASK_CONFLICT");
-        const image = await prepareImage(url, signal);
+        const images = await prepareImageGroup(urls, signal);
         signal.throwIfAborted();
         const revision = session.getSnapshot().revision;
         try {
-            const applied = applyResult(nodeId, "image", signal, (nodes) => update(nodes, image), taskId);
+            const applied = applyResult(nodeId, "image", signal, (nodes) => update(nodes, images), taskId);
             if (!applied && taskId) task.applied(taskId, signal);
             return applied;
         } finally {
@@ -428,12 +428,13 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                     const refs = context.referenceImages;
                     const imageModel = captureImageModel(imageConfig);
                     const options = task.options(nodeId, nodeId, controller.signal, { imageModel });
-                    const image = refs.length
-                        ? await requestEdit({ ...imageConfig, count: "1" }, context.prompt, refs, options).then((items) => items[0])
-                        : await requestGeneration({ ...imageConfig, count: "1" }, context.prompt, options).then((items) => items[0]);
-                    const applied = await applyImageResult({ nodeId, signal: controller.signal, taskId: options.taskId }, image.dataUrl, (prev, uploaded) => {
+                    const images = refs.length
+                        ? await requestEdit({ ...imageConfig, count: "1" }, context.prompt, refs, options)
+                        : await requestGeneration({ ...imageConfig, count: "1" }, context.prompt, options);
+                    const applied = await applyImageResult({ nodeId, signal: controller.signal, taskId: options.taskId }, images.map((image) => image.dataUrl), (prev, uploaded) => {
                         if (getNodeDefinition(sourceNode.type) !== definition) throw new PluginError("PLUGIN_INACTIVE");
-                        return prev.map((node) => node.id === nodeId && node.type === sourceNode.type ? { ...node, metadata: { ...node.metadata, ...imageMetadata(uploaded, imageModel, Date.now()), prompt: scene, model: generationConfig.model, status: NODE_STATUS_SUCCESS, errorDetails: undefined } } : node);
+                        const metadata = imageGroupMetadata(imageResultSlots(uploaded, imageModel, Date.now(), options.taskId));
+                        return prev.map((node) => node.id === nodeId && node.type === sourceNode.type ? { ...node, metadata: { ...node.metadata, ...metadata, prompt: scene, model: generationConfig.model, errorDetails: undefined } } : node);
                     }, () => { accepted = true; });
                     if (!applied) throw new PluginError("PLUGIN_INACTIVE");
                     if (panel && getNodeDefinition(sourceNode.type) === definition) panel.close();
@@ -512,12 +513,12 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                             try {
                                 check();
                                 signal.throwIfAborted();
-                                const image = referenceImages.length
-                                    ? await requestEdit({ ...generationConfig, count: "1" }, effectivePrompt, referenceImages, options).then((items) => items[0])
-                                    : await requestGeneration({ ...generationConfig, count: "1" }, effectivePrompt, options).then((items) => items[0]);
-                                const applied = await applyImageResult({ nodeId: rootId, signal, taskId: options.taskId }, image.dataUrl, (prev, uploaded) => {
-                                    const item = imageSlot(uploaded, imageId, imageModel, Date.now());
-                                    return prev.map((node) => node.id === rootId ? completeBatchImage(node, item) : node);
+                                const images = referenceImages.length
+                                    ? await requestEdit({ ...generationConfig, count: "1" }, effectivePrompt, referenceImages, options)
+                                    : await requestGeneration({ ...generationConfig, count: "1" }, effectivePrompt, options);
+                                const applied = await applyImageResult({ nodeId: rootId, signal, taskId: options.taskId }, images.map((image) => image.dataUrl), (prev, uploaded) => {
+                                    const results = imageResultSlots(uploaded, imageModel, Date.now(), options.taskId, imageId);
+                                    return prev.map((node) => node.id === rootId ? completeBatchImages(node, results) : node);
                                 }, () => { accepted = true; resultAccepted = true; });
                                 if (!applied) throw new PluginError("PLUGIN_INACTIVE");
                                 signal.throwIfAborted();
@@ -772,11 +773,11 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                 const imageModel = captureImageModel(generationConfig);
                 const options = task.options(node.id, node.id, controller.signal, { slotId: imageId, imageModel });
                 const singleImageConfig = { ...generationConfig, count: "1" };
-                const image = useReferenceImages
-                    ? await requestEdit(singleImageConfig, prompt, retryImages, options).then((items) => items[0])
-                    : await requestGeneration(singleImageConfig, prompt, options).then((items) => items[0]);
-                const applied = await applyImageResult({ nodeId: node.id, signal: controller.signal, taskId: options.taskId }, image.dataUrl, (prev, uploadedImage) => {
-                    const retryImage = imageSlot(uploadedImage, imageId || node.metadata?.primaryImageId || nanoid(), imageModel, Date.now());
+                const images = useReferenceImages
+                    ? await requestEdit(singleImageConfig, prompt, retryImages, options)
+                    : await requestGeneration(singleImageConfig, prompt, options);
+                const applied = await applyImageResult({ nodeId: node.id, signal: controller.signal, taskId: options.taskId }, images.map((image) => image.dataUrl), (prev, uploaded) => {
+                    const results = imageResultSlots(uploaded, imageModel, Date.now(), options.taskId, imageId);
                     const generationMetadata = savedImageMetadata?.generationType
                         ? {
                               generationType: savedImageMetadata.generationType,
@@ -790,7 +791,7 @@ export function useNodeGeneration(session: CanvasSession, { setDialogNodeId, cap
                         : buildImageGenerationMetadata(useReferenceImages ? "edit" : "generation", generationConfig, 1, retryImages);
                     return prev.map((item) => {
                         if (item.id !== node.id) return item;
-                        const updated = completeBatchImage(item, retryImage, { allowNewSlot: !imageId });
+                        const updated = completeBatchImages(item, results, { allowNewSlot: !imageId });
                         if (updated === item) return item;
                         return {
                             ...updated,

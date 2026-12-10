@@ -98,10 +98,12 @@ export async function readWorkbenchStatus(kind: "image" | "video" | "audio", rec
         let updatedAt = record.createdAt + record.durationMs;
         if (record.status !== "success" && models.tasks && taskIds.length) {
             const local = models.tasks;
+            let completedImages = 0;
             const states = await Promise.all(taskIds.map(async (id): Promise<ModelTask["status"] | "queued"> => {
                 try {
                     const snapshot = await local.read(id, signal);
                     updatedAt = Math.max(updatedAt, snapshot.updatedAt);
+                    if (kind === "image" && snapshot.status === "completed" && Array.isArray(snapshot.result)) completedImages += snapshot.result.length;
                     return snapshot.status;
                 } catch (error) {
                     if (!(error instanceof ModelExecutionError) || error.code !== "MODEL_TASK_MISSING") throw error;
@@ -109,7 +111,7 @@ export async function readWorkbenchStatus(kind: "image" | "video" | "audio", rec
                     return submittingRecords.has(record.id) ? "queued" : "interrupted";
                 }
             }));
-            successCount = states.filter((state) => state === "completed").length;
+            successCount = kind === "image" ? completedImages : states.filter((state) => state === "completed").length;
             failCount = states.filter((state) => state === "failed" || state === "cancelled" || state === "interrupted").length;
             if (states.includes("running")) status = "running";
             else if (states.includes("queued")) status = "queued";

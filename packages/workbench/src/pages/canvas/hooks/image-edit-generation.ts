@@ -11,6 +11,7 @@ import type { CanvasSession } from "@workbench/lib/canvas/canvas-session";
 import { prepareImage } from "@workbench/lib/canvas/canvas-session-media";
 import { buildAngleLabel, buildAnglePrompt, buildGenerationConfig, isGenerationCanceled } from "@workbench/lib/canvas/canvas-generation-helpers";
 import { buildImageGenerationMetadata, captureImageModel, imageMetadata } from "@workbench/lib/canvas/canvas-node-factory";
+import { imageGroupMetadata, imageResultSlots } from "@workbench/lib/canvas/node-images";
 import { fitImageInNode } from "@workbench/lib/canvas/canvas-node-size";
 import { readNodeResource } from "@workbench/lib/canvas/node-registry";
 import { executeCommand } from "@workbench/lib/plugins/commands";
@@ -21,7 +22,7 @@ import { useConfigStore, type AiConfig } from "@workbench/stores/use-config-stor
 import type { useCanvasTasks } from "../use-canvas-tasks";
 
 type PreparedImage = Awaited<ReturnType<typeof prepareImage>>;
-export type ApplyCanvasImageResult = (target: { nodeId: string; signal: AbortSignal; taskId?: string }, url: string, update: (nodes: CanvasNodeData[], image: PreparedImage) => CanvasNodeData[], onAccepted: () => void) => Promise<boolean>;
+export type ApplyCanvasImageResult = (target: { nodeId: string; signal: AbortSignal; taskId?: string }, urls: readonly string[], update: (nodes: CanvasNodeData[], images: PreparedImage[]) => CanvasNodeData[], onAccepted: () => void) => Promise<boolean>;
 
 type ImageEditGeneration = {
     session: CanvasSession;
@@ -123,12 +124,14 @@ export function createImageEditCommands(generation: ImageEditGeneration) {
             if (config) {
                 const imageModel = captureImageModel(config);
                 const options = generation.task.options(childId, node.id, signal, { imageModel });
-                const image = (await requestEdit(config, prompt, references, options))[0];
+                const images = await requestEdit(config, prompt, references, options);
                 signal.throwIfAborted();
-                const applied = await generation.applyImageResult({ nodeId: childId, signal, taskId: options.taskId }, image.dataUrl, (nodes, uploaded) => {
+                const applied = await generation.applyImageResult({ nodeId: childId, signal, taskId: options.taskId }, images.map((image) => image.dataUrl), (nodes, uploaded) => {
                     checkNodes();
                     signal.throwIfAborted();
-                    return nodes.map((item) => item.id === childId && item.type === CanvasNodeType.Image ? { ...item, ...fitImageInNode(item, uploaded.width, uploaded.height), metadata: { ...item.metadata, ...imageMetadata(uploaded, imageModel, Date.now()), prompt, ...generationMetadata } } : item);
+                    const [primary] = uploaded;
+                    const metadata = imageGroupMetadata(imageResultSlots(uploaded, imageModel, Date.now(), options.taskId));
+                    return nodes.map((item) => item.id === childId && item.type === CanvasNodeType.Image ? { ...item, ...fitImageInNode(item, primary.width, primary.height), metadata: { ...item.metadata, ...metadata, prompt, ...generationMetadata } } : item);
                 }, () => { resultAccepted = true; });
                 if (!applied) throw new PluginError("PLUGIN_NOT_FOUND");
                 signal.throwIfAborted();

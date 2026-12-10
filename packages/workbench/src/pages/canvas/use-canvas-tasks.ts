@@ -1,14 +1,15 @@
 import { useEffect, useRef } from "react";
 import { assertModelTaskTarget, ModelExecutionError, modelAssetUrl, type ModelTask, type ModelTaskTarget } from "@infinite-canvas/shared/model-http";
 import { CanvasNodeType, isCanvasTaskBinding, type CanvasImageModel, type CanvasNodeData, type CanvasNodeMetadata, type CanvasTaskBinding } from "@infinite-canvas/shared/canvas/schema/canvas";
-import { imageMetadata, audioMetadata, videoMetadata } from "@workbench/lib/canvas/canvas-node-factory";
-import { completeBatchImage, imageSlot } from "@workbench/lib/canvas/node-images";
+import { audioMetadata, videoMetadata } from "@workbench/lib/canvas/canvas-node-factory";
+import { completeBatchImages, imageGroupMetadata, imageResultSlots } from "@workbench/lib/canvas/node-images";
 import { fitImageInNode, fitNodeSize } from "@workbench/lib/canvas/canvas-node-size";
 import { uploadMediaFile } from "@workbench/services/file-storage";
 import { models } from "@workbench/services/api/models/runtime";
 import type { ModelRequestOptions } from "@workbench/services/api/models/types";
 import type { CanvasSession } from "@workbench/lib/canvas/canvas-session";
-import { prepareImage } from "@workbench/lib/canvas/canvas-session-media";
+import { prepareImageGroup } from "@workbench/lib/canvas/canvas-session-media";
+import { imageTaskResultUrls } from "@workbench/services/api/image";
 import { registerCanvasNodeAsset } from "@workbench/lib/canvas/register-canvas-asset";
 import { emitPluginEvent } from "@workbench/lib/plugins/runtime";
 import { modelOptionName } from "@workbench/stores/use-config-store";
@@ -36,19 +37,16 @@ async function resultMetadata(session: CanvasSession, task: ModelTask, signal: A
         return { content: task.result };
     }
     if (task.action === "image") {
-        const asset = Array.isArray(task.result) && task.result[0];
-        if (!asset || asset.collection !== "images" || !asset.key) throw new ModelExecutionError("MODEL_RESULT_MISSING");
-        const image = await prepareImage(modelAssetUrl(asset), signal);
-        const assetImage = { ...image, url: undefined };
+        const images = await prepareImageGroup(imageTaskResultUrls(task.result), signal);
         let source = imageModel;
-        const target = task.target;
-        if (!source && target?.page === "canvas" && target.slotId) {
+        const target = task.target?.page === "canvas" ? task.target : undefined;
+        if (!source && target?.slotId) {
             // 更新前提交的任务只返回模型名，优先保留对应图片槽里可核实的分组 ID。
             const slot = session.getSnapshot().nodes.find((node) => node.id === target.nodeId)?.metadata?.images?.find((image) => image.id === target.slotId);
             if (slot?.model && modelOptionName(slot.model) === task.model) source = { model: slot.model, modelSource: slot.modelSource };
         }
         source ??= { model: task.model };
-        return task.target?.slotId ? imageSlot(assetImage, task.target.slotId, source, task.updatedAt) : imageMetadata(assetImage, source, task.updatedAt);
+        return imageGroupMetadata(imageResultSlots(images, source, task.updatedAt, task.taskId, target?.slotId));
     }
     const asset = task.result;
     if (!asset || typeof asset === "string" || Array.isArray(asset) || asset.collection !== "media" || !asset.key) throw new ModelExecutionError("MODEL_RESULT_MISSING");
@@ -61,9 +59,13 @@ function updateRecovered(node: CanvasNodeData, binding: Binding, patch: CanvasNo
     const tasks = keep ? meta.tasks : meta.tasks?.filter((item) => !sameBinding(item, binding));
     const waitingForImage = (images: CanvasNodeMetadata["images"]) => tasks?.some((task) => images?.some((slot) => slot.id === task.slotId && slot.status === "loading"));
     const image = binding.slotId && meta.images?.find((slot) => slot.id === binding.slotId);
-    if (image && patch.status === "success") {
-        const updated = completeBatchImage(node, { ...image, ...patch, promotedAt: undefined, content: patch.content ?? image.content }, { recovered: true });
+    if (image && patch.images) {
+        const updated = completeBatchImages(node, patch.images, { recovered: true });
         return { ...updated, metadata: { ...updated.metadata, tasks, status: waitingForImage(updated.metadata?.images) ? "loading" as const : "success" as const, errorDetails: undefined } };
+    }
+    const first = patch.images?.[0];
+    if (!binding.slotId && first?.storageKey && meta.images?.some((item) => item.id === first.id && item.storageKey === first.storageKey)) {
+        return { ...node, metadata: { ...meta, tasks } };
     }
     const images = binding.slotId ? meta.images?.map((item) => item.id === binding.slotId ? { ...item, ...patch, content: patch.content ?? item.content } : item) : patch.images ?? meta.images;
     // 新一轮尚未出图时，恢复失败状态也沿用队首的占位图，旧图仍在历史列表里。

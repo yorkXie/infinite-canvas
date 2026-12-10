@@ -5,6 +5,7 @@ import { callScriptsReady } from "@workbench/stores/use-call-script-store";
 import { models } from "./models/runtime";
 import type { ModelRequestOptions } from "./models/types";
 import type { AiTextMessage } from "@infinite-canvas/shared/model-execution";
+import { ModelExecutionError, modelAssetUrl, type ModelTask } from "@infinite-canvas/shared/model-http";
 import { buildImageReferencePromptText } from "@workbench/lib/image-reference-prompt";
 import { imageSizePresets } from "@workbench/lib/media-size";
 import type { ReferenceImage } from "@workbench/types/image";
@@ -61,6 +62,13 @@ function resolveRequestSize(size: string) {
 
 export async function requestEdit(config: AiConfig, prompt: string, references: ReferenceImage[], options?: ModelRequestOptions) {
     return requestGeneration(config, buildImageReferencePromptText(prompt, references), options, references);
+}
+
+export function imageTaskResultUrls(result: ModelTask["result"]) {
+    if (!Array.isArray(result) || !result.length || result.some((asset) => asset.collection !== "images" || !asset.key)) {
+        throw new ModelExecutionError("MODEL_RESULT_MISSING");
+    }
+    return result.map(modelAssetUrl);
 }
 
 export async function requestGeneration(config: AiConfig, prompt: string, options?: ModelRequestOptions, references: ReferenceImage[] = []) {

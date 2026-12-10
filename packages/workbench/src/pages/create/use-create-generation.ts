@@ -1,11 +1,11 @@
-import { ModelExecutionError, modelAssetUrl, type ModelAsset } from "@infinite-canvas/shared/model-http";
+import { ModelExecutionError } from "@infinite-canvas/shared/model-http";
 import { useCallback, useRef, useState } from "react";
 import { toast } from "sonner";
 
 import { notifyCreateSessionsChanged } from "@workbench/lib/create-sessions-events";
 import { models } from "@workbench/services/api/models/runtime";
 import { requestAudioGeneration } from "@workbench/services/api/audio";
-import { requestEdit, requestGeneration } from "@workbench/services/api/image";
+import { imageTaskResultUrls, requestEdit, requestGeneration } from "@workbench/services/api/image";
 import { createVideoGenerationTask, isLocalVideoPending, isVideoTaskFailed, videoChannelFingerprint, waitForLocalVideo, waitForVideoGenerationTask } from "@workbench/services/api/video";
 import type { VideoGenerationResult, VideoGenerationTask } from "@workbench/services/api/models/types";
 import { storage } from "@workbench/services/storage/runtime";
@@ -28,16 +28,27 @@ type RecordsApi = {
 };
 
 export type LogOptions = { prompt: string; sessionId: string; references: ReferenceImage[]; onStarted?: () => void; onLog?: (log: CreateLog) => void; overrides?: Partial<AiConfig> };
-type ImageOutcome = { image: ImageLog["images"][number] } | { error: string };
+type ImageOutcome = { images: ImageLog["images"] } | { error: string };
 const savingVideoResults = new Set<string>();
 
 function applyImageOutcome(log: ImageLog, slotId: string, outcome: ImageOutcome, durationMs: number): ImageLog {
-    const slots = log.slots.map((slot) => slot.id === slotId ? ("error" in outcome ? { ...slot, error: outcome.error } : { id: slot.id }) : slot);
-    const images = slots.flatMap((slot) => "image" in outcome && outcome.image.id === slot.id ? [outcome.image] : log.images.filter((image) => image.id === slot.id));
+    if (!log.slots.some((slot) => slot.id === slotId) || log.images.some((image) => image.id === slotId)) return log;
+    const slots = log.slots.flatMap((slot) => {
+        if (slot.id !== slotId) return [slot];
+        if ("error" in outcome) return [{ ...slot, error: outcome.error }];
+        return outcome.images.map(({ id }) => ({ id }));
+    });
+    const results = new Map([...log.images, ...("images" in outcome ? outcome.images : [])].map((image) => [image.id, image]));
+    const images = slots.flatMap(({ id }) => {
+        const image = results.get(id);
+        return image ? [image] : [];
+    });
     const successCount = images.length, failCount = slots.filter((slot) => slot.error).length;
+    const status = successCount + failCount < slots.length ? "pending" : successCount ? "success" : "failed";
     return {
-        ...log, slots, images, successCount, failCount, durationMs: Math.max(log.durationMs, durationMs),
-        status: successCount + failCount < slots.length ? "pending" : successCount ? "success" : "failed",
+        ...log, slots, images, successCount, failCount, status,
+        imageCount: status === "pending" ? slots.length : successCount,
+        durationMs: Math.max(log.durationMs, durationMs),
     };
 }
 
@@ -96,16 +107,18 @@ export function useCreateGeneration(records: RecordsApi, pageSignal: { current: 
         else records.remove([log.id]);
     };
 
-    async function runImageLog(log: ImageLog, submit: ((slotId: string, signal: AbortSignal | undefined) => Promise<string>) | undefined, onStarted?: () => void) {
+    async function runImageLog(log: ImageLog, submit: ((slotId: string, signal: AbortSignal | undefined) => Promise<string[]>) | undefined, onStarted?: () => void) {
         const signal = pageSignal.current.signal;
         startSession(log.sessionId || "");
         records.upsert(log);
         submittingRecords.add(log.id);
         try {
             try {
-                await storage.imageRecords.setItem(log.id, serializeLog(log));
-                notifyCreateSessionsChanged();
-                onStarted?.();
+                if (submit) {
+                    await storage.imageRecords.setItem(log.id, serializeLog(log));
+                    notifyCreateSessionsChanged();
+                    onStarted?.();
+                }
             } catch {
                 if (!signal.aborted) {
                     const error = "生成记录尚未确认，尚未请求生成。请检查存储后重试。";
@@ -117,17 +130,30 @@ export function useCreateGeneration(records: RecordsApi, pageSignal: { current: 
             await Promise.allSettled(log.slots.map(async (slot) => {
                 if (slot.error || log.images.some((image) => image.id === slot.id)) return;
                 const started = performance.now();
+                let received = false;
                 let outcome: ImageOutcome;
                 try {
                     const observation = log.tasks ? signal : undefined;
                     observation?.throwIfAborted();
-                    const url = submit
+                    const urls = submit
                         ? await submit(slot.id, observation)
-                        : modelAssetUrl(((await models.tasks!.wait(slot.id, { signal, target: { page: "image", recordId: log.id } })).result as ModelAsset[])[0]);
-                    outcome = { image: await prepareImageResult(slot.id, url, started, observation) };
+                        : imageTaskResultUrls((await models.tasks!.wait(slot.id, { signal, target: { page: "image", recordId: log.id } })).result);
+                    received = true;
+                    if (!urls.length) throw new ModelExecutionError("MODEL_RESULT_MISSING");
+                    const images: ImageLog["images"] = [];
+                    for (const [index, url] of urls.entries()) {
+                        const id = index === 0 ? slot.id : `${slot.id}-result-${index + 1}`;
+                        images.push(await prepareImageResult(id, url, started, observation));
+                    }
+                    observation?.throwIfAborted();
+                    outcome = { images };
                 } catch (error) {
                     if (log.tasks && signal.aborted) return;
                     const text = error instanceof ModelExecutionError ? error.message : "图片生成未完成，请检查生成设置后重试。";
+                    if (log.tasks && received) {
+                        toast.error("图片已生成，暂时无法读取结果。重新打开创作页后会继续读取原任务。", workbenchMessageOptions.error);
+                        return;
+                    }
                     if (log.tasks && error instanceof ModelExecutionError && error.code === "MODEL_UNAVAILABLE") {
                         records.update(log.id, (current) => current.kind === "image" ? applyImageOutcome(current, slot.id, { error: text }, current.durationMs) : current);
                         return;
@@ -141,13 +167,17 @@ export function useCreateGeneration(records: RecordsApi, pageSignal: { current: 
                         return;
                     }
                     await syncLog(log);
-                    if ("image" in outcome) await registerMediaAsset({
-                        kind: "image", storageKey: outcome.image.storageKey, url: outcome.image.dataUrl,
-                        width: outcome.image.width, height: outcome.image.height, bytes: outcome.image.bytes, mimeType: outcome.image.mimeType,
+                    if ("images" in outcome) await Promise.all(outcome.images.map((image) => registerMediaAsset({
+                        kind: "image", storageKey: image.storageKey, url: image.dataUrl,
+                        width: image.width, height: image.height, bytes: image.bytes, mimeType: image.mimeType,
                         title: log.title || "生成图片", source: "创作", metadata: { source: "create-page", prompt: log.prompt, recordId: log.id },
-                    }).catch((error) => console.error("[assets] register generated image", error));
+                    }).catch((error) => console.error("[assets] register generated image", error))));
                 } catch (error) {
                     console.error("[create] save image result", error);
+                    if (log.tasks && "images" in outcome) {
+                        toast.error("图片已生成，结果尚未写入创作记录。重新打开创作页后会继续读取原任务。", workbenchMessageOptions.error);
+                        return;
+                    }
                     records.update(log.id, (current) => current.kind === "image" ? applyImageOutcome(current, slot.id, { error: "生成结果尚未保存，请重新生成。" }, durationMs) : current);
                 }
             }));
@@ -180,7 +210,7 @@ export function useCreateGeneration(records: RecordsApi, pageSignal: { current: 
             const images = log.references.length
                 ? await requestEdit(requestConfig, options.prompt, log.references, requestOptions)
                 : await requestGeneration(requestConfig, options.prompt, requestOptions);
-            return images[0].dataUrl;
+            return images.map((image) => image.dataUrl);
         }, options.onStarted);
     }
 
