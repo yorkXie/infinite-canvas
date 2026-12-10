@@ -31,8 +31,14 @@ export type CanvasResourceReference = {
     active: boolean;
 };
 
-export function buildNodeMentionReferences(node: ReadonlyCanvasNode, nodes: readonly ReadonlyCanvasNode[], connections: readonly ReadonlyCanvasConnection[], binding?: ScopeBinding) {
-    return labelResourceNodes(getMentionResourceNodes(node.id, nodes, connections, binding), true, binding);
+export function buildNodeMentionReferences(node: ReadonlyCanvasNode, nodes: readonly ReadonlyCanvasNode[], connections: readonly ReadonlyCanvasConnection[], binding?: ScopeBinding, includeSourceImage = false) {
+    const inputs = getMentionResourceNodes(node.id, nodes, connections, binding);
+    const source = includeSourceImage ? readNodeResource(node, "render", binding) : null;
+    // 原图编辑请求会先附节点自己的图片，再按连线顺序附上游图片。
+    const ordered = source?.kind === "image" && (source.storageKey || source.url)
+        ? [node, ...inputs.filter((input) => input.id !== node.id)]
+        : inputs;
+    return labelResourceNodes(ordered, true, binding);
 }
 
 export function getMentionResourceNodes<T extends ReadonlyCanvasNode>(nodeId: string, nodes: readonly T[], connections: readonly ReadonlyCanvasConnection[], binding?: ScopeBinding) {

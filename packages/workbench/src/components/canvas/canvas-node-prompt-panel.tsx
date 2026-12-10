@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useReducer, useRef, useState } from "react";
 import { ArrowUp, LoaderCircle, Maximize2, Square } from "lucide-react";
 import { Button } from "@infinite-canvas/plugin-sdk/ui/button";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@infinite-canvas/plugin-sdk/ui/tooltip";
@@ -15,7 +15,7 @@ import { useThemeStore } from "@workbench/stores/use-theme-store";
 import { CanvasImageSettingsPopover } from "./canvas-image-settings-popover";
 import { CanvasPromptLibrary } from "./canvas-prompt-library";
 import { CanvasAudioSettingsPopover, type CanvasAudioSettingKey } from "./canvas-audio-settings-popover";
-import { CanvasPromptChipInput } from "./canvas-prompt-chip-input";
+import { CanvasPromptChipInput, type PromptEditorHandle } from "./canvas-prompt-chip-input";
 import { CanvasVideoSettingsPopover } from "./canvas-video-settings-popover";
 import { CanvasTextSettingsPopover } from "./canvas-text-settings-popover";
 import { type CanvasGenerationMode, type CanvasNodeData } from "@infinite-canvas/shared/canvas/schema/canvas";
@@ -41,8 +41,8 @@ export function CanvasNodePromptPanel({ ctx, mode, onImageSettingsOpenChange }: 
     const nodes = ctx.getNodes();
     const connectedNodes = ctx.getUpstream();
     const globalConfig = useEffectiveConfig();
-    const references = buildNodeMentionReferences(node, nodes, ctx.getConnections(), ctx.scope);
     const keepImageHistory = node.type === "image" && globalConfig.keepCanvasImageHistory;
+    const references = buildNodeMentionReferences(node, nodes, ctx.getConnections(), ctx.scope, mode === "image" && !keepImageHistory && !getNodeDefinition(node.type)?.useBuiltinPanel?.writeBackToSelf);
     const mentionReferences = keepImageHistory ? references.filter((reference) => reference.nodeId !== node.id) : references;
     const openConfigDialog = useConfigStore((state) => state.openConfigDialog);
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
@@ -55,6 +55,10 @@ export function CanvasNodePromptPanel({ ctx, mode, onImageSettingsOpenChange }: 
     const canUseReferences = mentionReferences.some((reference) => reference.nodeId !== node.id && (mode === "audio" ? reference.kind === "text" : mode !== "text" || reference.kind === "text" || reference.kind === "image"));
     const [prompt, setPrompt] = useState(node.metadata?.composerContent ?? node.metadata?.prompt ?? "");
     const [expanded, setExpanded] = useState(false);
+    const compactEditor = useRef<PromptEditorHandle>(null);
+    const expandedEditor = useRef<PromptEditorHandle>(null);
+    const caret = useRef<number | undefined>(undefined);
+    const [, refreshReferences] = useReducer((revision: number) => revision + 1, 0);
     const report = (error: unknown) => { if (!ctx.scope.signal.aborted) void toast.error(getPluginErrorMessage(error), workbenchMessageOptions.error); };
     const onConfigChange = (nodeId: string, patch: Partial<CanvasNodeData["metadata"]>) => {
         const current = ctx.getNode(nodeId);
@@ -66,11 +70,14 @@ export function CanvasNodePromptPanel({ ctx, mode, onImageSettingsOpenChange }: 
     const onStartReferenceSelection = (nodeId: string) => { void hostActions.nodeSelectReferences({ nodeId }, ctx.scope.signal).catch(report); };
     const onDisconnectReference = (fromNodeId: string, toNodeId: string) => {
         const ids = ctx.getConnections().filter((edge) => edge.fromNodeId === fromNodeId && edge.toNodeId === toNodeId).map((edge) => edge.id);
-        void ctx.commands.execute(canvasApply, { ops: [{ type: "delete_connections", ids }] }, { scope: ctx.scope }).catch(report);
+        void ctx.commands.execute(canvasApply, { ops: [{ type: "delete_connections", ids }] }, { scope: ctx.scope }).then(() => {
+            if (!ctx.scope.signal.aborted) refreshReferences();
+        }).catch(report);
     };
 
     // Restore prompts only when switching nodes; preserve the current input after generation on the same node.
     useEffect(() => {
+        caret.current = undefined;
         setPrompt(node.metadata?.composerContent ?? node.metadata?.prompt ?? "");
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [node.id]);
@@ -88,8 +95,9 @@ export function CanvasNodePromptPanel({ ctx, mode, onImageSettingsOpenChange }: 
         });
     };
 
-    const openExpandedEditor = () => {
-        setExpanded(true);
+    const insertImage = (id: string) => {
+        const reference = mentionReferences.find((item) => item.nodeId === id && item.kind === "image");
+        if (reference) (expanded ? expandedEditor : compactEditor).current?.insertReference(reference);
     };
 
     const promptPlaceholder = ({ "image": "描述要生成的图片内容", "video": "描述要生成的视频内容", "audio": "描述要生成的音频内容", "text": "请输入你想要生成的文本内容", "editImage": "请输入你想要把这张图修改成什么", "editText": "请输入你想要将本段文本修改成什么" } as Record<string, string>)[mode === "image" && hasImageContent ? "editImage" : mode === "text" && hasTextContent ? "editText" : mode];
@@ -97,14 +105,18 @@ export function CanvasNodePromptPanel({ ctx, mode, onImageSettingsOpenChange }: 
     return (
         <div
             data-canvas-no-zoom
-            className="rounded-2xl border p-3 shadow-2xl backdrop-blur"
+            className="relative rounded-2xl border p-3 shadow-2xl backdrop-blur"
             style={{ background: theme.toolbar.panel, borderColor: theme.toolbar.border, color: theme.node.text }}
             onMouseDown={(event) => event.stopPropagation()}
             onPointerDown={(event) => event.stopPropagation()}
             onWheel={(event) => event.stopPropagation()}
         >
-            <CanvasNodeReferenceBar nodeId={node.id} scope={ctx.scope} nodes={nodes} connectedNodes={connectedNodes} onDisconnect={onDisconnectReference} onStartSelection={onStartReferenceSelection} />
+            <Tooltip><TooltipTrigger asChild>
+                <Button type="button" variant="ghost" size="icon-sm" className="absolute right-2 top-1 size-7 rounded-full" style={{ color: theme.node.text }} onClick={() => setExpanded(true)} aria-label="放大编辑"><Maximize2 className="size-3.5" /></Button>
+            </TooltipTrigger><TooltipContent>放大编辑</TooltipContent></Tooltip>
+            <CanvasNodeReferenceBar nodeId={node.id} scope={ctx.scope} nodes={nodes} connectedNodes={connectedNodes} onInsertImage={insertImage} onDisconnect={onDisconnectReference} onStartSelection={onStartReferenceSelection} />
             <CanvasPromptChipInput
+                ref={compactEditor} caret={caret}
                 value={prompt}
                 references={mentionReferences}
                 onChange={updatePrompt}
@@ -116,9 +128,6 @@ export function CanvasNodePromptPanel({ ctx, mode, onImageSettingsOpenChange }: 
 
             <div className="mt-2 flex min-w-0 items-center justify-between gap-2">
                 <div className="flex min-w-0 items-center gap-2">
-                    <Tooltip><TooltipTrigger asChild>
-                        <Button type="button" variant="ghost" size="icon-sm" className="shrink-0 rounded-full" style={{ color: theme.node.text }} onClick={openExpandedEditor} aria-label="放大编辑"><Maximize2 className="size-3.5" /></Button>
-                    </TooltipTrigger><TooltipContent>放大编辑</TooltipContent></Tooltip>
                     <CanvasPromptLibrary onSelect={updatePrompt} />
                     {mode === "image" ? (
                         <>
@@ -170,14 +179,17 @@ export function CanvasNodePromptPanel({ ctx, mode, onImageSettingsOpenChange }: 
                     </span>
                 </Button>
             </div>
-            <CanvasDialog title="编辑提示词" open={expanded} width={760} onClose={() => setExpanded(false)}>
+            <CanvasDialog title="编辑提示词" open={expanded} width={760} onClose={() => setExpanded(false)}
+                editorFocus={{ onExpand: () => expandedEditor.current?.focusAtCaret(), onCollapse: () => compactEditor.current?.focusAtCaret() }}>
                 <div data-canvas-no-zoom className="pt-2" onWheelCapture={(event) => event.stopPropagation()}>
-                    <CanvasNodeReferenceBar nodeId={node.id} scope={ctx.scope} nodes={nodes} connectedNodes={connectedNodes} onDisconnect={onDisconnectReference} onStartSelection={(nodeId) => { setExpanded(false); onStartReferenceSelection?.(nodeId); }} />
+                    <CanvasNodeReferenceBar expanded nodeId={node.id} scope={ctx.scope} nodes={nodes} connectedNodes={connectedNodes} onInsertImage={insertImage} onDisconnect={onDisconnectReference} onStartSelection={(nodeId) => { setExpanded(false); onStartReferenceSelection?.(nodeId); }} />
                     <CanvasPromptChipInput
+                        ref={expandedEditor} caret={caret}
+                        onCollapse={() => setExpanded(false)}
                         value={prompt}
                         references={mentionReferences}
                         onChange={updatePrompt}
-                        className="thin-scrollbar h-[52dvh] min-h-80 w-full cursor-text overflow-y-auto rounded-xl border p-4 text-[15px] leading-6 outline-none"
+                        className="thin-scrollbar h-[52dvh] w-full cursor-text overflow-y-auto rounded-xl border p-4 text-[15px] leading-6 outline-none"
                         style={{ background: "transparent", borderColor: theme.toolbar.border, color: theme.node.text }}
                         placeholder={promptPlaceholder}
                     />

@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import type { CSSProperties, KeyboardEvent, MouseEvent, PointerEvent } from "react";
+import { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import type { CSSProperties, KeyboardEvent, MouseEvent, PointerEvent, Ref, RefObject } from "react";
 import { createPortal } from "react-dom";
 import { ImagePreview } from "@workbench/components/ui/image-preview-group";
 import { FileText, Image as ImageIcon, Music2, Video } from "lucide-react";
@@ -11,11 +11,19 @@ import type { CanvasResourceReference } from "@workbench/lib/canvas/canvas-resou
 import { useImagePreview } from "@workbench/hooks/use-image-preview";
 import { getImagePreviewRevision, loadImagePreview, previewUrlFor, subscribeImagePreviews } from "@workbench/services/image-storage";
 
+export type PromptEditorHandle = {
+    insertReference: (reference: CanvasResourceReference) => void;
+    focusAtCaret: () => void;
+};
+
 type Props = {
+    ref: Ref<PromptEditorHandle>;
+    caret: RefObject<number | undefined>;
     value: string;
     references: CanvasResourceReference[];
     onChange: (value: string) => void;
     onSubmit?: () => void;
+    onCollapse?: () => void;
     className?: string;
     style?: CSSProperties;
     placeholder?: string;
@@ -32,7 +40,7 @@ type Token =
 
 // Prompt-panel contentEditable input: @ references embed thumbnail chips instead of plain label text.
 // Serialization converts chips back to reference labels so the generated value matches the former textarea semantics.
-export function CanvasPromptChipInput({ value, references, onChange, onSubmit, className, style, placeholder }: Props) {
+export function CanvasPromptChipInput({ ref, caret, value, references, onChange, onSubmit, onCollapse, className, style, placeholder }: Props) {
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     const editorRef = useRef<HTMLDivElement>(null);
     const composingRef = useRef(false);
@@ -68,7 +76,7 @@ export function CanvasPromptChipInput({ value, references, onChange, onSubmit, c
     }, [mention, activeReferences]);
 
     // Rebuild the DOM from value when unfocused, or when a focused value is an external change rather than an emitted echo.
-    useEffect(() => {
+    useLayoutEffect(() => {
         const editor = editorRef.current;
         if (!editor) return;
         if (editor.contains(document.activeElement) && value === lastEmittedRef.current) return;
@@ -113,28 +121,42 @@ export function CanvasPromptChipInput({ value, references, onChange, onSubmit, c
         setActiveIndex(0);
     };
 
-    const insertReference = (reference: CanvasResourceReference) => {
+    const rememberCaret = () => {
+        const editor = editorRef.current;
+        const selection = window.getSelection();
+        if (!editor || !selection?.rangeCount) return;
+        const prefix = selection.getRangeAt(0).cloneRange();
+        if (!editor.contains(prefix.commonAncestorContainer)) return;
+        prefix.setStart(editor, 0);
+        caret.current = serializeNodes(prefix.cloneContents().childNodes).length;
+    };
+
+    const focusAtCaret = () => {
         const editor = editorRef.current;
         if (!editor) return;
-        removeActiveMention();
+        const offset = caret.current ?? Infinity;
+        editor.focus({ preventScroll: true });
+        restoreCaret(editor, offset);
+    };
+
+    const insertReference = (reference: CanvasResourceReference) => {
+        const editor = editorRef.current;
+        const selection = window.getSelection();
+        if (!editor || !selection) return;
+        if (document.activeElement !== editor || !selection.rangeCount || !editor.contains(selection.getRangeAt(0).commonAncestorContainer)) focusAtCaret();
+        if (mention) removeActiveMention();
+        const range = selection.getRangeAt(0);
+        range.deleteContents();
         const chip = createReferenceChip(reference, theme, openReferenceImage);
         const space = document.createTextNode(" ");
-        const selection = window.getSelection();
-        const range = selection?.rangeCount ? selection.getRangeAt(0) : null;
-        if (range) {
-            range.insertNode(space);
-            range.insertNode(chip);
-            range.setStartAfter(space);
-            range.collapse(true);
-            selection?.removeAllRanges();
-            selection?.addRange(range);
-        } else {
-            editor.append(chip, space);
-            placeCaretAtEnd(editor);
-        }
+        range.insertNode(space);
+        range.insertNode(chip);
+        selection.collapse(space, 1);
+        rememberCaret();
         closeMention();
         emit(serializeEditor(editor));
     };
+    useImperativeHandle(ref, () => ({ insertReference, focusAtCaret }));
 
     const showPlaceholder = !value.trim();
 
@@ -188,6 +210,12 @@ export function CanvasPromptChipInput({ value, references, onChange, onSubmit, c
                             return;
                         }
                     }
+                    if (event.key === "Escape" && onCollapse && !imagePreview) {
+                        event.preventDefault();
+                        rememberCaret();
+                        onCollapse();
+                        return;
+                    }
                     if ((event.key === "Backspace" || event.key === "Delete") && deleteAdjacentReference(event.key)) {
                         event.preventDefault();
                         requestAnimationFrame(syncFromEditor);
@@ -200,7 +228,8 @@ export function CanvasPromptChipInput({ value, references, onChange, onSubmit, c
                     }
                     requestAnimationFrame(syncMention);
                 }}
-                onBlur={() => window.setTimeout(closeMention, 120)}
+                onSelect={rememberCaret}
+                onBlur={() => { rememberCaret(); window.setTimeout(closeMention, 120); }}
             />
             {mention && candidates.length ? (
                 <MentionMenu container={editorRef.current?.closest<HTMLElement>('[role="dialog"]') ?? document.body} rect={mention.rect} references={candidates} activeIndex={Math.min(activeIndex, candidates.length - 1)} theme={theme} onSelect={insertReference} />
@@ -300,17 +329,23 @@ function createReferenceChip(reference: CanvasResourceReference, theme: (typeof 
     wrapper.dataset.refLabel = reference.label;
     if (reference.kind === "image") {
         wrapper.setAttribute("type", "button");
-        wrapper.setAttribute("aria-label", `预览${reference.label}`);
-        wrapper.className = "mx-px inline-flex size-6 cursor-pointer items-center justify-center overflow-hidden rounded align-middle";
+        wrapper.setAttribute("aria-label", `预览${reference.title}（${reference.label}）`);
+        wrapper.title = `${reference.title}（${reference.label}）`;
+        wrapper.className = "mx-px inline-flex h-6 max-w-40 cursor-pointer items-center gap-1 rounded border px-1 align-middle text-xs";
+        Object.assign(wrapper.style, { background: theme.toolbar.panel, borderColor: theme.node.stroke, color: theme.node.text });
         const preview = previewUrlFor(reference.storageKey);
         if (preview) {
             const image = document.createElement("img");
             image.src = preview;
-            image.alt = reference.title;
-            image.className = "size-6 rounded object-cover";
-            image.onerror = () => { wrapper.textContent = reference.label; };
+            image.alt = "";
+            image.className = "size-5 shrink-0 rounded object-cover";
+            image.onerror = () => image.remove();
             wrapper.appendChild(image);
-        } else wrapper.textContent = reference.label;
+        }
+        const name = document.createElement("span");
+        name.className = "truncate";
+        name.textContent = reference.title;
+        wrapper.appendChild(name);
         wrapper.addEventListener("pointerdown", (event) => {
             if (event.button !== 0) return;
             event.preventDefault();
@@ -349,7 +384,11 @@ function serializeNodes(nodes: NodeListOf<ChildNode>) {
         const label = node.dataset.refLabel;
         if (label) result += label;
         else if (node.tagName === "BR") result += "\n";
-        else result += serializeNodes(node.childNodes);
+        else {
+            // Chromium 的普通回车会创建 div 行，空行内的 br 只是光标占位。
+            if (startsEditorLine(node)) result += "\n";
+            if (!(node.childNodes.length === 1 && node.firstChild instanceof HTMLBRElement)) result += serializeNodes(node.childNodes);
+        }
     });
     return result;
 }
@@ -427,13 +466,37 @@ function closestEditor(node: Node) {
     return element?.closest("[contenteditable='true']") || null;
 }
 
-function placeCaretAtEnd(element: HTMLElement) {
-    const range = document.createRange();
-    range.selectNodeContents(element);
-    range.collapse(false);
+function startsEditorLine(node: HTMLElement) {
+    return Boolean(node.previousSibling && (node.tagName === "DIV" || node.tagName === "P"));
+}
+
+// 两个编辑器使用同一份提示词。按保存的文字和图片编号计数，忽略标签的显示名称。
+function restoreCaret(editor: HTMLElement, offset: number) {
+    const walker = document.createTreeWalker(editor, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+        acceptNode(node) {
+            if (node.parentElement?.closest("[data-ref-label]")) return NodeFilter.FILTER_REJECT;
+            return node.nodeType === Node.TEXT_NODE || node instanceof HTMLElement && (node.dataset.refLabel || node.tagName === "BR" || startsEditorLine(node))
+                ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
+        },
+    });
     const selection = window.getSelection();
-    selection?.removeAllRanges();
-    selection?.addRange(range);
+    for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+        const length = node instanceof HTMLElement ? (node.dataset.refLabel?.length ?? 1) : (node.textContent?.length ?? 0);
+        if (offset <= length) {
+            if (node.nodeType === Node.TEXT_NODE) selection?.collapse(node, offset);
+            else if (node instanceof HTMLElement && startsEditorLine(node)) selection?.collapse(node, 0);
+            else {
+                const range = document.createRange();
+                range.selectNode(node);
+                range.collapse(offset === 0);
+                selection?.removeAllRanges();
+                selection?.addRange(range);
+            }
+            return;
+        }
+        offset -= length;
+    }
+    selection?.collapse(editor, editor.childNodes.length);
 }
 
 // Split value into text fragments and matching active labels, which are already sorted by descending length.

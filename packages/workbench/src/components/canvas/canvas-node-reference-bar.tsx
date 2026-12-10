@@ -17,7 +17,16 @@ import { PluginError, getPluginErrorMessage } from "@infinite-canvas/shared/plug
 import { executeCommand } from "@workbench/lib/plugins/commands";
 import type { ScopeBinding } from "@infinite-canvas/plugin-sdk/runtime";
 
-export function CanvasNodeReferenceBar({ nodeId, scope, nodes, connectedNodes, onDisconnect, onStartSelection }: { nodeId: string; scope: ScopeBinding; nodes: readonly ReadonlyCanvasNode[]; connectedNodes: readonly ReadonlyCanvasNode[]; onDisconnect?: (fromNodeId: string, toNodeId: string) => void; onStartSelection?: (nodeId: string) => void }) {
+export function CanvasNodeReferenceBar({ nodeId, scope, nodes, connectedNodes, expanded, onInsertImage, onDisconnect, onStartSelection }: {
+    nodeId: string;
+    scope: ScopeBinding;
+    nodes: readonly ReadonlyCanvasNode[];
+    connectedNodes: readonly ReadonlyCanvasNode[];
+    expanded?: boolean;
+    onInsertImage: (id: string) => void;
+    onDisconnect?: (fromNodeId: string, toNodeId: string) => void;
+    onStartSelection?: (nodeId: string) => void;
+}) {
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     useNodeRegistryVersion((state) => state.version);
     const references = connectedNodes.flatMap((sourceNode) => (sourceNode.type === CanvasNodeType.Group ? getGroupResourceNodes(sourceNode.id, nodes, "render", scope) : [sourceNode]).map((node) => ({ node, sourceNodeId: sourceNode.id })));
@@ -25,7 +34,7 @@ export function CanvasNodeReferenceBar({ nodeId, scope, nodes, connectedNodes, o
         <div className="mb-2">
             <div className="mb-1.5 text-[11px] font-medium" style={{ color: theme.node.muted }}>参考内容</div>
             <div className="thin-scrollbar flex min-h-12 gap-2 overflow-x-auto pb-1">
-                {references.map(({ node, sourceNodeId }) => <ReferenceItem key={`${sourceNodeId}:${node.id}`} node={node} scope={scope} onRemove={() => onDisconnect?.(sourceNodeId, nodeId)} />)}
+                {references.map(({ node, sourceNodeId }) => <ReferenceItem key={`${sourceNodeId}:${node.id}`} node={node} scope={scope} expanded={expanded} onInsertImage={onInsertImage} onRemove={() => onDisconnect?.(sourceNodeId, nodeId)} />)}
                 <button type="button" className="grid size-12 shrink-0 place-items-center rounded-xl border bg-transparent transition hover:opacity-70" style={{ borderColor: theme.toolbar.border, color: theme.node.muted }} title="从画布选择参考节点" onClick={() => onStartSelection?.(nodeId)}>
                     <Plus className="size-4" />
                 </button>
@@ -34,7 +43,7 @@ export function CanvasNodeReferenceBar({ nodeId, scope, nodes, connectedNodes, o
     );
 }
 
-function ReferenceItem({ node, scope, onRemove }: { node: ReadonlyCanvasNode; scope: ScopeBinding; onRemove: () => void }) {
+function ReferenceItem({ node, scope, expanded, onInsertImage, onRemove }: { node: ReadonlyCanvasNode; scope: ScopeBinding; expanded?: boolean; onInsertImage: (id: string) => void; onRemove: () => void }) {
     const theme = canvasThemes[useThemeStore((state) => state.theme)];
     useSyncExternalStore(subscribeImagePreviews, getImagePreviewRevision);
     const resource = readNodeResource(node, "render", scope);
@@ -45,19 +54,23 @@ function ReferenceItem({ node, scope, onRemove }: { node: ReadonlyCanvasNode; sc
     useEffect(() => { if (resource?.kind === "image") void loadImagePreview(resource.storageKey); }, [resource?.kind, resource?.storageKey]);
     useEffect(() => () => popover?.abort(), [popover]);
     const Icon = resource?.kind === "image" ? ImageIcon : resource?.kind === "video" ? Video : resource?.kind === "audio" ? Music2 : resource?.kind === "text" ? FileText : Puzzle;
+    const isImage = resource?.kind === "image";
+    const lockAbove = expanded && isImage;
     return (
         <HoverCard.Root openDelay={150} closeDelay={100} open={Boolean(popover)} onOpenChange={(open) => {
             if (open) { if (!popover) setPopover(new AbortController()); }
             else { popover?.abort(); setPopover(null); }
         }}>
-            <HoverCard.Trigger asChild><div ref={trigger} tabIndex={0} aria-label={node.title} className="group relative grid size-12 shrink-0 place-items-center rounded-xl border" style={{ background: theme.toolbar.activeBg, borderColor: theme.toolbar.border }}>
-                <span className="grid size-full place-items-center overflow-hidden rounded-[inherit]">
+            <HoverCard.Trigger asChild><div ref={trigger} tabIndex={isImage ? undefined : 0} aria-label={node.title} className="group relative grid size-12 shrink-0 place-items-center rounded-xl border" style={{ background: theme.toolbar.activeBg, borderColor: theme.toolbar.border }}>
+                {isImage && <button type="button" aria-label={`插入图片引用：${node.title}`} className="absolute inset-0 cursor-pointer rounded-[inherit]" onMouseDown={(event) => event.preventDefault()} onClick={() => onInsertImage(node.id)} />}
+                <span className="pointer-events-none grid size-full place-items-center overflow-hidden rounded-[inherit]">
                     {thumbnail && thumbnail !== failed ? <img src={thumbnail} alt="" onError={() => setFailed(thumbnail)} className="size-full object-cover" /> : <Icon className="size-4 opacity-65" />}
                 </span>
                 <button type="button" className="absolute right-0 top-0 grid size-5 place-items-center rounded-full border opacity-0 shadow-sm transition-opacity group-hover:opacity-100 focus-visible:opacity-100" style={{ background: theme.toolbar.panel, borderColor: theme.toolbar.border }} aria-label="断开参考连接" title="断开参考连接" onMouseDown={(event) => event.stopPropagation()} onClick={(event) => { event.stopPropagation(); onRemove(); }}><X className="size-3" /></button>
             </div></HoverCard.Trigger>
             <HoverCard.Portal container={trigger.current?.closest<HTMLElement>('[role="dialog"]')}>
-                <HoverCard.Content side="top" align="start" sideOffset={6} collisionPadding={8} data-canvas-shortcuts-ignore data-canvas-no-zoom
+                <HoverCard.Content side="top" align="start" sideOffset={6} collisionPadding={8} avoidCollisions={!lockAbove} data-canvas-shortcuts-ignore data-canvas-no-zoom
+                    style={lockAbove ? { maxWidth: "var(--radix-hover-card-content-available-width)", maxHeight: "var(--radix-hover-card-content-available-height)" } : undefined}
                     className="workbench-dialog pointer-events-auto z-[1200] max-w-[calc(100vw-16px)] rounded-lg bg-(--workbench-elevated-panel) p-3 text-(--workbench-elevated-text)">
                     {popover && <ReferencePreview node={node} resource={resource} scope={scope} signal={popover.signal} />}
                 </HoverCard.Content>
@@ -71,9 +84,9 @@ function ReferencePreview({ node, resource, scope, signal }: { node: ReadonlyCan
     const resourceSignal = resource?.signal;
     const playbackSignal = useMemo(() => resourceSignal ? AbortSignal.any([resourceSignal, scope.signal, signal]) : signal, [resourceSignal, scope.signal, signal]);
     const preview = resource?.kind === "image" ? previewUrlFor(resource.storageKey) : undefined;
-    if (resource?.kind === "image") return <div className="w-72 space-y-2">
-        {preview && preview !== failed ? <img src={preview} alt={node.title} onError={() => setFailed(preview)} className="max-h-52 w-full rounded-lg object-contain" /> : <div className="grid h-32 place-items-center"><ImageIcon className="size-6 opacity-50" /></div>}
-        <button type="button" className="rounded-md px-2 py-1 text-xs hover:bg-black/5 dark:hover:bg-white/10" onClick={() => {
+    if (resource?.kind === "image") return <div className="flex w-72 max-w-full flex-col items-start gap-2" style={{ maxHeight: "calc(var(--radix-hover-card-content-available-height) - 1.5rem)" }}>
+        {preview && preview !== failed ? <img src={preview} alt={node.title} onError={() => setFailed(preview)} className="min-h-0 max-h-52 w-full rounded-lg object-contain" /> : <div className="grid h-32 min-h-0 w-full place-items-center"><ImageIcon className="size-6 opacity-50" /></div>}
+        <button type="button" className="shrink-0 rounded-md px-2 py-1 text-xs hover:bg-black/5 dark:hover:bg-white/10" onClick={() => {
             void executeCommand(nodePreviewImage, { nodeId: node.id }, { scope, signal: resource.signal }).catch((error) => {
                 if (!scope.signal.aborted && !resource.signal.aborted && !(error instanceof PluginError && ["PLUGIN_INACTIVE", "PLUGIN_SCOPE_CLOSED", "PLUGIN_PROJECT_CHANGED"].includes(error.code))) void toast.error(getPluginErrorMessage(error), workbenchMessageOptions.error);
             });
